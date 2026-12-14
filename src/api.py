@@ -6,6 +6,7 @@ POST /api/cite       {paper_id, my_research}       인용문 초안
 GET  /api/papers                                   저장된 논문 목록
 GET  /api/history                                  내 대화 기록
 """
+import hashlib
 import json
 import re
 import os
@@ -22,6 +23,47 @@ DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "30"))
 MAX_INPUT = 2000  # 입력 글자 수 제한 (토큰 폭탄 방지)
 lam = boto3.client("lambda")
 usage_tbl = boto3.resource("dynamodb").Table(os.environ["USAGE_TABLE"])
+
+# ---------------------------------------------------------------- 모니터링 (CloudWatch EMF)
+M = {}    # 요청 1건 동안 쌓는 지표 (RetrievalMs, LlmMs, TopScore, NoAnswer ...)
+CTX = {}  # 로그에만 남길 정보 (질문, 출처 논문 등)
+UNITS = {"Ms": "Milliseconds"}
+
+
+def timed_llm(*a, **kw):
+    t = time.time()
+    try:
+        return llm(*a, **kw)
+    finally:
+        M["LlmMs"] = M.get("LlmMs", 0) + round((time.time() - t) * 1000)
+        M["LlmCalls"] = M.get("LlmCalls", 0) + 1
+
+
+def timed_search(*a, **kw):
+    t = time.time()
+    hits = vector_search(*a, **kw)
+    M["RetrievalMs"] = round((time.time() - t) * 1000)
+    if hits:
+        M["TopScore"] = hits[0]["score"]
+        CTX["sources"] = [h["paper_id"] for h in hits]
+    return hits
+
+
+def emit_metrics(route, status, latency_ms, user):
+    """CloudWatch Embedded Metric Format: 이 로그 한 줄이 그대로 사용자 지정 지표가 된다."""
+    vals = {"Requests": 1, "LatencyMs": latency_ms,
+            "Errors4xx": int(400 <= status < 500), "Errors5xx": int(status >= 500), **M}
+    print(json.dumps({
+        "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+            "Namespace": "ResearchMate",
+            "Dimensions": [["Route"], []],
+            "Metrics": [{"Name": k, "Unit": "Milliseconds" if k.endswith("Ms") else
+                         ("None" if k == "TopScore" else "Count")} for k in vals],
+        }]},
+        "Route": route.rsplit("/", 1)[-1], "status": status,
+        "user": hashlib.sha256((user or "-").encode()).hexdigest()[:10],
+        **vals, **CTX,
+    }, ensure_ascii=False, default=str))
 
 
 def take_quota(user) -> bool:
@@ -76,7 +118,7 @@ def search(user, body):
     if not q:
         return resp(400, {"error": "query 필요"})
     if HANGUL.search(q):  # arXiv는 영어 검색만 잘 됨 → 한국어 질의는 영어 키워드로 변환
-        q = llm("Translate the user's research topic into at most 4 English search words "
+        q = timed_llm("Translate the user's research topic into at most 4 English search words "
                 "(e.g. 'retrieval augmented generation hallucination'). Output only the words.", q, max_tokens=30)
     papers = arxiv_search(q, min(int(body.get("max", 5)), 5))
     new = [p for p in papers if save_paper_meta(p)]
@@ -92,14 +134,18 @@ def chat(user, body):
     q = (body.get("question") or "").strip()
     if not q:
         return resp(400, {"error": "question 필요"})
-    hits = vector_search(q, k=6, paper_id=body.get("paper_id"))
+    CTX["question"] = q[:200]
+    M["NoAnswer"] = 0
+    hits = timed_search(q, k=6, paper_id=body.get("paper_id"))
     if not hits:
+        M["NoAnswer"] = 1
         return resp(200, {"answer": "아직 인덱싱된 논문이 없습니다. 먼저 논문을 검색해 수집해 주세요.", "sources": []})
     if not body.get("paper_id") and hits[0]["score"] < MIN_SCORE:  # 환각 방지: 관련 근거가 없으면 답변 생성 안 함
+        M["NoAnswer"] = 1
         return resp(200, {"answer": "저장된 논문에서 이 질문과 관련된 내용을 찾지 못했습니다. "
                                     "왼쪽 검색창에서 관련 논문을 먼저 검색해 수집해 주세요.", "sources": []})
     ctx, sources = build_context(hits)
-    answer = llm(GROUNDING, f"[근거]\n{ctx}\n\n[질문]\n{q}")
+    answer = timed_llm(GROUNDING, f"[근거]\n{ctx}\n\n[질문]\n{q}")
     answer = LEADING_CITES.sub("", answer)  # 모델이 답변 앞에 [1][2].. 를 나열하는 경우 제거
     chats_tbl.put_item(Item={"user_id": user, "ts": int(time.time() * 1000), "mode": "chat",
                              "question": q, "answer": answer})
@@ -125,7 +171,7 @@ def summarize(user, body):
         "위 논문을 아래 형식의 마크다운으로 요약하라. 본문에 근거가 없는 항목은 '본문에서 확인 불가'로 적는다.\n"
         "## 한 줄 요약\n## 연구 목적\n## 연구 방법\n## 주요 결과\n## 한계 및 향후 연구\n## 핵심 키워드"
     )
-    summary = llm("너는 논문을 정확하게 요약하는 연구 보조 AI다. 한국어로 답한다.", prompt)
+    summary = timed_llm("너는 논문을 정확하게 요약하는 연구 보조 AI다. 한국어로 답한다.", prompt)
     chats_tbl.put_item(Item={"user_id": user, "ts": int(time.time() * 1000), "mode": "summarize",
                              "question": p["title"], "answer": summary})
     return resp(200, {"summary": summary, "paper": paper_brief(pid)})
@@ -136,7 +182,7 @@ def cite(user, body):
     p = get_paper(pid) if pid else None
     if not p or not mine:
         return resp(400, {"error": "paper_id, my_research 필요"})
-    hits = vector_search(mine, k=4, paper_id=pid)
+    hits = timed_search(mine, k=4, paper_id=pid)
     ctx, sources = build_context(hits)
     authors = p.get("authors") or []
     ref = f"{', '.join(authors[:3])}{' et al.' if len(authors) > 3 else ''} ({p.get('published', '')[:4]}). {p['title']}. arXiv:{p.get('arxiv_id', pid)}."
@@ -147,7 +193,7 @@ def cite(user, body):
         "## 인용문 초안 (논문 본문에 넣을 수 있는 한국어 문장 2~3개, 영어 버전 1개, 저자-연도 표기)\n"
         "## 참고문헌 (APA)"
     )
-    draft = llm(GROUNDING, prompt)
+    draft = timed_llm(GROUNDING, prompt)
     chats_tbl.put_item(Item={"user_id": user, "ts": int(time.time() * 1000), "mode": "cite",
                              "question": mine, "answer": draft})
     return resp(200, {"draft": draft, "reference": ref, "sources": sources})
@@ -200,9 +246,18 @@ def health():
 
 
 def handler(event, context):
-    route = event.get("routeKey")
+    route = event.get("routeKey") or "-"
     if route == "GET /api/health":
         return health()
+    M.clear(); CTX.clear()
+    t = time.time()
+    r = _handle(event, route)
+    claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
+    emit_metrics(route, r["statusCode"], round((time.time() - t) * 1000), claims.get("sub"))
+    return r
+
+
+def _handle(event, route):
     fn = ROUTES.get(route)
     if not fn:
         return resp(404, {"error": f"unknown route {route}"})
@@ -225,4 +280,5 @@ def handler(event, context):
         return fn(user, body)
     except Exception as e:  # noqa: BLE001
         print("ERROR", route, repr(e))  # 상세 내용은 CloudWatch 로그에만
+        CTX["error"] = repr(e)[:300]
         return resp(500, {"error": "서버 오류가 발생했습니다."})

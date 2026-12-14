@@ -35,6 +35,8 @@ def handler(event, context):
         except Exception as e:  # noqa: BLE001
             print("pdf parse failed", e)
             text = ""
+        # 버그 수정: 수식 기호(𝑥 등)가 깨진 surrogate 문자로 추출되면 UTF-8 인코딩에서 실패 → 깨진 문자 제거
+        text = text.encode("utf-8", "ignore").decode("utf-8")
 
         meta = get_paper(paper_id) or {}
         head = f"Title: {meta.get('title', '')}\nAbstract: {meta.get('summary', '')}"

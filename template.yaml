@@ -128,6 +128,9 @@ Resources:
       DefaultRouteSettings: # API 전체 속도 제한 (초당 2건, 순간 최대 5건)
         ThrottlingRateLimit: 2
         ThrottlingBurstLimit: 5
+      AccessLogSettings: # 요청 1건당 1줄 접근 로그 (상태코드, 지연시간, 경로)
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","time":"$context.requestTime","route":"$context.routeKey","status":"$context.status","latencyMs":"$context.responseLatency","integrationMs":"$context.integrationLatency","authError":"$context.authorizer.error","integrationError":"$context.integrationErrorMessage"}'
       Auth:
         DefaultAuthorizer: CognitoJwt
         Authorizers:
@@ -282,6 +285,62 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
 
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/researchmate/${AWS::StackName}/api-access"
+      RetentionInDays: 30
+
+  LatencyAlarm: # 질의 응답 p90이 20초를 넘으면 (API Gateway 30초 제한 접근)
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: API 응답 지연 p90 > 20초
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions: [{ Name: ApiId, Value: !Ref HttpApi }]
+      ExtendedStatistic: p90
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 20000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-ops"
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+          {"type":"text","x":0,"y":0,"width":24,"height":1,"properties":{"markdown":"## ResearchMate 운영 대시보드 — 요청 / 응답 시간 / 오류 / RAG 품질 / Bedrock"}},
+          {"type":"metric","x":0,"y":1,"width":8,"height":6,"properties":{"title":"API 요청 수 · 오류 (5분)","region":"${AWS::Region}","view":"timeSeries","stat":"Sum","period":300,
+            "metrics":[["AWS/ApiGateway","Count","ApiId","${HttpApi}",{"label":"요청"}],[".","4xx",".",".",{"label":"4xx"}],[".","5xx",".",".",{"label":"5xx"}]]}},
+          {"type":"metric","x":8,"y":1,"width":8,"height":6,"properties":{"title":"API 응답 시간 (ms)","region":"${AWS::Region}","view":"timeSeries","period":300,
+            "metrics":[["AWS/ApiGateway","Latency","ApiId","${HttpApi}",{"stat":"p50","label":"p50"}],["...",{"stat":"p90","label":"p90"}],["...",{"stat":"Maximum","label":"최대"}]],
+            "annotations":{"horizontal":[{"label":"API Gateway 제한 30초","value":30000}]}}},
+          {"type":"metric","x":16,"y":1,"width":8,"height":6,"properties":{"title":"기능별 응답 시간 p90 (ms)","region":"${AWS::Region}","view":"timeSeries","stat":"p90","period":300,
+            "metrics":[["ResearchMate","LatencyMs","Route","chat",{"label":"질문"}],["...","summarize",{"label":"요약"}],["...","cite",{"label":"인용"}],["...","search",{"label":"검색"}]]}},
+          {"type":"metric","x":0,"y":7,"width":8,"height":6,"properties":{"title":"Lambda 호출 수","region":"${AWS::Region}","view":"timeSeries","stat":"Sum","period":300,
+            "metrics":[["AWS/Lambda","Invocations","FunctionName","${ApiFunction}",{"label":"api"}],["...","${CollectFunction}",{"label":"collect"}],["...","${IngestFunction}",{"label":"ingest"}]]}},
+          {"type":"metric","x":8,"y":7,"width":8,"height":6,"properties":{"title":"Lambda 오류 · 스로틀","region":"${AWS::Region}","view":"timeSeries","stat":"Sum","period":300,
+            "metrics":[["AWS/Lambda","Errors","FunctionName","${ApiFunction}",{"label":"api 오류"}],["...","${CollectFunction}",{"label":"collect 오류"}],["...","${IngestFunction}",{"label":"ingest 오류"}],["AWS/Lambda","Throttles","FunctionName","${ApiFunction}",{"label":"api 스로틀"}]]}},
+          {"type":"metric","x":16,"y":7,"width":8,"height":6,"properties":{"title":"질문 처리 단계별 시간 (평균 ms)","region":"${AWS::Region}","view":"timeSeries","stat":"Average","period":300,
+            "metrics":[["ResearchMate","RetrievalMs","Route","chat",{"label":"벡터 검색"}],[".","LlmMs",".",".",{"label":"LLM 생성"}],[".","LatencyMs",".",".",{"label":"전체"}]]}},
+          {"type":"metric","x":0,"y":13,"width":8,"height":6,"properties":{"title":"RAG 품질: 최고 유사도 · 답변 없음","region":"${AWS::Region}","view":"timeSeries","period":300,
+            "metrics":[["ResearchMate","TopScore","Route","chat",{"stat":"Average","label":"평균 최고 유사도"}],[".","NoAnswer",".",".",{"stat":"Sum","label":"답변 없음(건)","yAxis":"right"}]]}},
+          {"type":"metric","x":8,"y":13,"width":8,"height":6,"properties":{"title":"Bedrock 호출 · 지연 (ms)","region":"${BedrockRegion}","view":"timeSeries","period":300,
+            "metrics":[[{"expression":"SEARCH('{AWS/Bedrock,ModelId} MetricName=\"Invocations\"', 'Sum', 300)","id":"inv","label":"호출"}],[{"expression":"SEARCH('{AWS/Bedrock,ModelId} MetricName=\"InvocationLatency\"', 'Average', 300)","id":"lat","label":"지연","yAxis":"right"}]]}},
+          {"type":"metric","x":16,"y":13,"width":8,"height":6,"properties":{"title":"Bedrock 토큰 사용량","region":"${BedrockRegion}","view":"timeSeries","period":300,
+            "metrics":[[{"expression":"SEARCH('{AWS/Bedrock,ModelId} MetricName=\"InputTokenCount\"', 'Sum', 300)","id":"in","label":"입력"}],[{"expression":"SEARCH('{AWS/Bedrock,ModelId} MetricName=\"OutputTokenCount\"', 'Sum', 300)","id":"out","label":"출력"}]]}},
+          {"type":"log","x":0,"y":19,"width":24,"height":7,"properties":{"title":"최근 요청 (상태 · 지연 · 유사도 · 질문)","region":"${AWS::Region}","view":"table",
+            "query":"SOURCE '${ApiLog}' | filter ispresent(Route) | fields @timestamp, Route, status, LatencyMs, LlmMs, TopScore, NoAnswer, question | sort @timestamp desc | limit 30"}},
+          {"type":"log","x":0,"y":26,"width":24,"height":6,"properties":{"title":"오류 로그 (전체 Lambda)","region":"${AWS::Region}","view":"table",
+            "query":"SOURCE '${ApiLog}' | SOURCE '${CollectLog}' | SOURCE '${IngestLog}' | filter @message like /ERROR|Traceback|Task timed out|failed/ | fields @timestamp, @log, @message | sort @timestamp desc | limit 30"}}
+          ]}
+        - ApiLog: !Sub "/aws/lambda/${ApiFunction}"
+          CollectLog: !Sub "/aws/lambda/${CollectFunction}"
+          IngestLog: !Sub "/aws/lambda/${IngestFunction}"
+
   MonthlyBudget: # 월 예산의 80% 넘으면 이메일 경보
     Type: AWS::Budgets::Budget
     Condition: HasAlertEmail
@@ -312,3 +371,5 @@ Outputs:
     Value: !Ref UserPoolClient
   CollectFunctionName:
     Value: !Ref CollectFunction
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${AWS::StackName}-ops"
